@@ -28,7 +28,9 @@ BuildArch:      noarch
 # NOTE: never write a percent-sign macro name inside a comment. RPM expands
 # macros in comments too, and the expansion can produce a line that starts
 # with a directive, which the parser then rejects.
-BuildRequires:  bash
+# No BuildRequires: nothing is compiled. The payload is a bash script and a
+# Python script that are installed verbatim, so rpmbuild needs nothing beyond
+# its own coreutils.
 
 # Runtime requirements. Both front ends shell out to ffmpeg (x11grab input,
 # libx264 encoder, pulse audio input); the GUI additionally imports PyQt5.
