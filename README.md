@@ -77,7 +77,7 @@ cd openEuler-recorder
 ### 方式二：RPM 包
 
 ```bash
-sudo dnf install ./openEuler-recorder-0.1.0-1.*.noarch.rpm
+sudo dnf install ./openEuler-recorder-*.noarch.rpm
 ```
 
 自行构建见 [packaging/build-rpm.sh](packaging/build-rpm.sh)。
