@@ -23,7 +23,11 @@ BuildArch:      noarch
 # The source tarball is produced by packaging/build-rpm.sh. rpmbuild derives
 # its file name from the last component of Source0, so the tarball is called
 # v<version>.tar.gz and unpacks to openEuler-recorder-<version>/, which is what
-# %autosetup expects below.
+# the autosetup directive below expects.
+#
+# NOTE: never write a percent-sign macro name inside a comment. RPM expands
+# macros in comments too, and the expansion can produce a line that starts
+# with a directive, which the parser then rejects.
 BuildRequires:  bash
 
 # Runtime requirements. Both front ends shell out to ffmpeg (x11grab input,
@@ -69,8 +73,8 @@ bash -n openEuler-recorder
 # and Icon=openEuler-recorder, so it is installed verbatim; this spec performs no
 # text substitution on it.
 #
-# %doc installs README.md as /usr/share/doc/openEuler-recorder/README.md, which is
-# the README path of the documented layout.
+# The doc directive installs README.md as /usr/share/doc/openEuler-recorder/README.md,
+# which is the README path of the documented layout.
 %license LICENSE
 %doc README.md
 /usr/bin/openEuler-recorder
