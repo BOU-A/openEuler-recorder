@@ -1,0 +1,14 @@
+# Normalize every text file to LF, in the repository and in the working tree.
+# Without this, a Windows checkout with core.autocrlf=true would turn the
+# shebang into "#!/bin/bash\r" and every script would fail on Linux.
+* text=auto eol=lf
+
+# Binary / opaque formats: never touch them.
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.ico  binary
+*.gif  binary
+*.gz   binary
+*.rpm  binary
+*.AppImage binary

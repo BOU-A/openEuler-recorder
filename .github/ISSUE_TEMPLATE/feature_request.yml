@@ -1,0 +1,36 @@
+name: Feature request
+description: Suggest an improvement or a new capability.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the suggestion.
+
+        Please search the existing issues first. A short discussion is much cheaper than a large pull request that cannot be merged.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: Describe the situation rather than the implementation. What are you recording, on which desktop, and where does the current tool get in the way?
+      placeholder: I record on a 4K display and the fixed 30 fps in the CLI is not enough for ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: What would you like to happen?
+      description: The behaviour you have in mind, including the flags or UI controls you would expect.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you have considered
+      description: Other tools, workarounds, or a different design you weighed up. "None" is a valid answer.
+    validations:
+      required: false

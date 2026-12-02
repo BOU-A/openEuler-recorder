@@ -1,0 +1,342 @@
+#!/bin/bash
+# openEuler Recorder — lightweight X11 screen recorder built on ffmpeg x11grab.
+#
+# Usage:
+#   openEuler-recorder start [NAME] [AREA]   start recording in the background
+#   openEuler-recorder stop                  stop gracefully (flushes the MP4)
+#   openEuler-recorder status                show current state
+#   openEuler-recorder list                  list recordings
+#   openEuler-recorder play [NAME]           play the latest or a given recording
+#   openEuler-recorder --help
+#
+# AREA is WxH+X+Y, e.g. 1280x720+100+100 (omit it to capture the whole screen).
+#
+# Environment:
+#   SCREEN_RECORD_DIR    output directory (default: ~/Videos/Recordings)
+#   SCREEN_RECORD_FPS    frame rate (default: 30)
+#   SCREEN_RECORD_AUDIO  set to 1 to also record PulseAudio system audio
+#   DISPLAY              X display (default: :0)
+
+set -euo pipefail
+umask 077
+
+VERSION="0.1.0"
+PROG="openEuler-recorder"
+
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+STATE_FILE="$RUNTIME_DIR/$PROG-${UID}.state"
+LOG_FILE="$RUNTIME_DIR/$PROG-${UID}.log"
+LOCK_DIR="$RUNTIME_DIR/$PROG-${UID}.lock"
+HOME_DIR="${HOME:-$PWD}"
+REC_DIR="${SCREEN_RECORD_DIR:-$HOME_DIR/Videos/Recordings}"
+FPS="${SCREEN_RECORD_FPS:-30}"
+DISPLAY="${DISPLAY:-:0}"
+
+usage() {
+    cat <<'EOF'
+用法:
+  openEuler-recorder start [文件名] [区域]   开始录制（后台）
+  openEuler-recorder stop                    停止录制（优雅退出，保证文件完整）
+  openEuler-recorder status                  查看录制状态
+  openEuler-recorder list                    列出录制文件
+  openEuler-recorder play [文件名]           播放最新/指定的录制文件
+  openEuler-recorder --version               显示版本
+  openEuler-recorder --help                  显示本帮助
+
+示例:
+  openEuler-recorder start                             # 录全屏，自动生成文件名
+  openEuler-recorder start demo.mp4                    # 指定文件名
+  openEuler-recorder start demo.mp4 1280x720+0+0       # 只录 1280x720 区域
+
+区域格式: 宽x高+X+Y，宽高范围 1..32768，X/Y 可为负（多显示器）
+环境变量:
+  SCREEN_RECORD_DIR     输出目录（默认 ~/Videos/Recordings）
+  SCREEN_RECORD_FPS     帧率（默认 30）
+  SCREEN_RECORD_AUDIO   设为 1 时同时录制 PulseAudio 系统声音
+  DISPLAY               X 显示（默认 :0）
+EOF
+}
+
+# --- 状态文件 ---------------------------------------------------------------
+# 只接受正整数 PID。0 会命中整个进程组，负数会给所有进程发信号，
+# 两者都必须挡住，否则 stop 会误杀无关进程。
+state_pid() {
+    local pid
+    pid="$(sed -n '1p' "$STATE_FILE" 2>/dev/null || true)"
+    case "$pid" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    if [ "$pid" -gt 1 ] 2>/dev/null; then
+        printf '%s' "$pid"
+    fi
+}
+
+state_out() {
+    local out
+    out="$(sed -n '2p' "$STATE_FILE" 2>/dev/null || true)"
+    # 只信任落在录制目录内的路径，防止被改坏的 state 指向别处
+    case "$out" in
+        "$REC_DIR"/*) printf '%s' "$out" ;;
+    esac
+}
+
+state_write() {
+    local pid="$1" out="$2" tmp
+    tmp="$STATE_FILE.$$"
+    printf '%s\n%s\n' "$pid" "$out" > "$tmp"
+    mv -f "$tmp" "$STATE_FILE"
+}
+
+# 校验该 PID 确实是我们的 ffmpeg，避免 PID 复用导致误杀
+pid_is_ours() {
+    local pid="$1"
+    if [ -r "/proc/$pid/cmdline" ]; then
+        tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'ffmpeg'
+        return
+    fi
+    return 0
+}
+
+is_running() {
+    local pid
+    pid="$(state_pid)"
+    [ -n "$pid" ] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    pid_is_ours "$pid"
+}
+
+# mkdir 在 POSIX 上是原子的，比 flock 可移植（部分环境没有 flock）
+acquire_lock() {
+    local waited=0 owner
+    while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+        owner="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+        if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null; then
+            rm -rf "$LOCK_DIR"
+            continue
+        fi
+        if [ "$waited" -ge 30 ]; then
+            echo "错误: 另一个 start 正在进行中，请稍后重试" >&2
+            exit 1
+        fi
+        sleep 0.1
+        waited=$((waited + 1))
+    done
+    echo "$$" > "$LOCK_DIR/pid"
+    trap 'release_lock' EXIT
+}
+
+release_lock() {
+    rm -rf "$LOCK_DIR"
+}
+
+# --- 参数校验 ---------------------------------------------------------------
+parse_area() {
+    local area="$1" w h x y
+    local re='^([0-9]+)x([0-9]+)\+(-?[0-9]+)[,+ ](-?[0-9]+)$'
+    if [[ ! "$area" =~ $re ]]; then
+        echo "错误: 区域格式应为 宽x高+X+Y，例如 1280x720+100+100（收到: $area）" >&2
+        return 1
+    fi
+    w="${BASH_REMATCH[1]}"
+    h="${BASH_REMATCH[2]}"
+    x="${BASH_REMATCH[3]}"
+    y="${BASH_REMATCH[4]}"
+    if [ "$w" -lt 1 ] || [ "$h" -lt 1 ] || [ "$w" -gt 32768 ] || [ "$h" -gt 32768 ]; then
+        echo "错误: 区域宽高必须在 1..32768 之间（收到 ${w}x${h}）" >&2
+        return 1
+    fi
+    printf '%s %s %s %s\n' "$w" "$h" "$x" "$y"
+}
+
+sanitize_name() {
+    local name="$1"
+    case "$name" in
+        *$'\n'*)
+            echo "错误: 文件名不能包含换行符" >&2
+            return 1
+            ;;
+    esac
+    name="${name##*/}"
+    case "$name" in
+        ''|.|..)
+            echo "错误: 非法文件名" >&2
+            return 1
+            ;;
+    esac
+    printf '%s\n' "$name"
+}
+
+human_size() {
+    local f="$1"
+    if [ -f "$f" ]; then
+        du -h "$f" 2>/dev/null | cut -f1
+    else
+        echo "?"
+    fi
+}
+
+# --- 命令 -------------------------------------------------------------------
+cmd_start() {
+    local name="${1:-}"
+    local area="${2:-}"
+
+    if [ -n "$name" ]; then
+        if ! name="$(sanitize_name "$name")"; then
+            exit 1
+        fi
+    else
+        name="rec-$(date +%Y%m%d-%H%M%S).mp4"
+    fi
+    local lower="${name,,}"
+    case "$lower" in
+        *.mp4|*.mkv|*.webm) ;;
+        *) name="$name.mp4" ;;
+    esac
+
+    local -a video=()
+    if [ -n "$area" ]; then
+        local parsed w h x y
+        if ! parsed="$(parse_area "$area")"; then
+            exit 1
+        fi
+        read -r w h x y <<< "$parsed"
+        video=(-f x11grab -video_size "${w}x${h}" -framerate "$FPS" -i "$DISPLAY+$x,$y")
+    else
+        video=(-f x11grab -framerate "$FPS" -i "$DISPLAY")
+    fi
+
+    local -a audio=()
+    local -a acodec=()
+    if [ "${SCREEN_RECORD_AUDIO:-0}" = "1" ]; then
+        audio=(-f pulse -i default)
+        acodec=(-c:a aac -b:a 128k)
+    fi
+
+    mkdir -p "$REC_DIR"
+    local out="$REC_DIR/$name"
+
+    # 先抢锁再判断是否在录，避免并发 start 各自起一个 ffmpeg
+    acquire_lock
+    if is_running; then
+        release_lock
+        echo "已在录制中 (PID $(state_pid))，请先执行: $PROG stop" >&2
+        exit 1
+    fi
+    rm -f "$STATE_FILE"
+
+    echo "开始录制 -> $out"
+    [ -n "$area" ] && echo "区域: $area"
+    echo "帧率: $FPS fps"
+
+    nohup ffmpeg -y -hide_banner -loglevel warning -nostdin \
+        "${video[@]}" "${audio[@]}" \
+        -c:v libx264 -preset ultrafast -pix_fmt yuv420p -movflags +faststart \
+        "${acodec[@]}" \
+        "$out" > "$LOG_FILE" 2>&1 &
+
+    local pid=$!
+    state_write "$pid" "$out"
+    release_lock
+
+    # 确认 ffmpeg 真的起来了，避免"假成功"
+    sleep 1
+    if ! kill -0 "$pid" 2>/dev/null; then
+        rm -f "$STATE_FILE"
+        echo "错误: ffmpeg 启动失败，日志如下：" >&2
+        tail -n 15 "$LOG_FILE" >&2 || true
+        exit 1
+    fi
+
+    echo "PID: $pid"
+    echo "停止请用: $PROG stop"
+}
+
+cmd_stop() {
+    if ! is_running; then
+        rm -f "$STATE_FILE"
+        echo "当前没有在录制"
+        exit 1
+    fi
+    local pid out
+    pid="$(state_pid)"
+    out="$(state_out)"
+
+    echo "停止录制 (PID $pid)..."
+    kill -INT "$pid" 2>/dev/null || true
+    local i
+    for i in $(seq 1 50); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.2
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "SIGINT 未生效，改用 SIGTERM..." >&2
+        kill -TERM "$pid" 2>/dev/null || true
+        sleep 2
+    fi
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "警告: 进程未退出，强制结束（文件可能不完整）" >&2
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+    rm -f "$STATE_FILE"
+
+    echo "已停止。"
+    if [ -n "$out" ] && [ -f "$out" ]; then
+        echo "文件: $out ($(human_size "$out"))"
+    else
+        echo "文件目录: $REC_DIR"
+    fi
+}
+
+cmd_status() {
+    if is_running; then
+        local pid out
+        pid="$(state_pid)"
+        out="$(state_out)"
+        echo "正在录制 (PID $pid)"
+        ps -p "$pid" -o pid,etime,cmd --no-headers 2>/dev/null || true
+        [ -n "$out" ] && echo "输出文件: $out ($(human_size "$out"))"
+    else
+        echo "当前没有在录制"
+        rm -f "$STATE_FILE"
+    fi
+}
+
+cmd_list() {
+    echo "录制文件目录: $REC_DIR"
+    if [ -d "$REC_DIR" ]; then
+        ls -lht "$REC_DIR" | head -20 || true
+    fi
+}
+
+cmd_play() {
+    local f="${1:-}"
+    if [ -n "$f" ]; then
+        f="$REC_DIR/$f"
+    else
+        f="$(ls -t "$REC_DIR"/*.mp4 2>/dev/null | head -1 || true)"
+    fi
+    if [ -z "$f" ] || [ ! -f "$f" ]; then
+        echo "没有找到录制文件" >&2
+        exit 1
+    fi
+    if ! command -v ffplay >/dev/null 2>&1; then
+        echo "未找到 ffplay，请改用系统播放器打开: $f" >&2
+        exit 1
+    fi
+    echo "播放: $f"
+    exec ffplay -autoexit "$f"
+}
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift || true
+
+case "$cmd" in
+    start)        cmd_start "$@" ;;
+    stop)         cmd_stop ;;
+    status)       cmd_status ;;
+    list)         cmd_list ;;
+    play)         cmd_play "$@" ;;
+    --version|-v) echo "$PROG $VERSION" ;;
+    --help|-h|"") usage ;;
+    *)            echo "未知命令: $cmd" >&2; usage >&2; exit 1 ;;
+esac

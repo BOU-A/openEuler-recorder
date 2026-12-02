@@ -1,0 +1,96 @@
+name: Bug report
+description: A recording came out wrong, the app crashed, or it refused to start.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this.
+
+        Please search the existing issues first, closed ones included, so the same bug does not get chased twice. If you are unsure whether something counts as a bug, open a feature request instead.
+
+  - type: input
+    id: os-version
+    attributes:
+      label: openEuler version
+      description: "Output of `cat /etc/openEuler-release`, or the distribution and version you are on if it is not openEuler."
+      placeholder: openEuler 24.03 LTS SP4
+    validations:
+      required: true
+
+  - type: dropdown
+    id: desktop
+    attributes:
+      label: Desktop environment
+      description: The desktop session you were recording on.
+      options:
+        - UKUI
+        - GNOME
+        - KDE Plasma
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: session-type
+    attributes:
+      label: Session type
+      description: "X11 or Wayland? Check with `echo $XDG_SESSION_TYPE`."
+      options:
+        - X11
+        - Wayland
+        - Not sure
+    validations:
+      required: true
+
+  - type: input
+    id: ffmpeg-version
+    attributes:
+      label: ffmpeg version
+      description: "The first line of `ffmpeg -version`."
+      placeholder: ffmpeg version 6.1.1 Copyright (c) 2000-2023 the FFmpeg developers
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The exact commands or clicks, in order. Numbered steps are easiest to follow.
+      placeholder: |
+        1. Run `openEuler-recorder start demo.mp4 1280x720+0+0`
+        2. Wait ten seconds
+        3. Run `openEuler-recorder stop`
+        4. Play ~/Videos/Recordings/demo.mp4
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+      description: What you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+      description: What actually happened. Paste the exact error message if there is one.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        The CLI writes ffmpeg's output to a log file beside its state file: `$XDG_RUNTIME_DIR/openEuler-recorder.log`, or `/tmp/openEuler-recorder.log` when `XDG_RUNTIME_DIR` is unset. Recordings go to `~/Videos/Recordings`. The GUI keeps no log of its own: start it from a terminal with `openEuler-recorder-gui` and copy what it prints. If a take ended by itself, the GUI also shows the tail of ffmpeg's output in a dialog, which is worth pasting here.
+      render: shell
+      placeholder: |
+        $ cat /tmp/openEuler-recorder.log        # or $XDG_RUNTIME_DIR/openEuler-recorder.log
+        $ ls -lh ~/Videos/Recordings
+    validations:
+      required: false

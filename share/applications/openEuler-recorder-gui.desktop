@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=openEuler Recorder
+Name[zh_CN]=openEuler 录屏工具
+GenericName=Screen Recorder
+GenericName[zh_CN]=录屏工具
+Comment=Record your X11 desktop to MP4 using ffmpeg
+Comment[zh_CN]=基于 ffmpeg 的图形界面录屏工具
+Exec=openEuler-recorder-gui
+Icon=openEuler-recorder
+Terminal=false
+Categories=AudioVideo;Recorder;
+Keywords=record;screen;capture;screencast;video;ffmpeg;openEuler;
+Keywords[zh_CN]=录屏;录制;屏幕;视频;
+StartupNotify=true

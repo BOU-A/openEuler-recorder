@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""openEuler Recorder GUI — PyQt5 front-end for ffmpeg x11grab.
+
+No third-party Python dependencies beyond PyQt5 (which ships with the distro).
+"""
+
+import os
+import re
+import sys
+import time
+import argparse
+import subprocess
+from datetime import datetime
+
+from PyQt5.QtCore import Qt, QProcess, QTimer
+from PyQt5.QtGui import QIcon, QFont
+from PyQt5.QtWidgets import (
+    QApplication, QWidget, QLabel, QLineEdit, QPushButton, QComboBox,
+    QFormLayout, QVBoxLayout, QHBoxLayout, QGroupBox, QMessageBox,
+    QSystemTrayIcon, QMenu, QSpinBox, QStyle, QFileDialog,
+)
+
+VERSION = "0.1.0"
+PROG = "openEuler-recorder-gui"
+
+REC_DIR = os.path.expanduser(
+    os.environ.get("SCREEN_RECORD_DIR", "~/Videos/Recordings")
+)
+DISPLAY = os.environ.get("DISPLAY", ":0")
+
+AREA_RE = re.compile(r"^([0-9]+)[xX]([0-9]+)\+(-?[0-9]+)[,+ ](-?[0-9]+)$")
+AREA_MAX = 32768
+
+APP_ICON_NAME = "openEuler-recorder"
+FALLBACK_ICON_NAME = "media-record"
+
+
+def human_size(path):
+    try:
+        n = os.path.getsize(path)
+    except OSError:
+        return "?"
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return ("%.0f %s" % (n, unit)) if unit == "B" else ("%.1f %s" % (n, unit))
+        n /= 1024.0
+    return "?"
+
+
+class RecorderGUI(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.process = None
+        self.recording = False
+        self._stopping = False
+        self._started_at = 0.0
+        self._current_out = None
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.init_ui()
+
+    # ---------------------------------------------------------------- UI
+    def init_ui(self):
+        self.setWindowTitle("openEuler Recorder  (ffmpeg) " + VERSION)
+        self.setFixedWidth(480)
+
+        title = QLabel("屏幕录制")
+        title.setFont(QFont("", 16, QFont.Bold))
+        title.setAlignment(Qt.AlignCenter)
+
+        form = QGroupBox("录制设置")
+        fl = QFormLayout()
+
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("留空则自动生成文件名")
+        fl.addRow("文件名:", self.name_edit)
+
+        self.area_combo = QComboBox()
+        self.area_combo.addItems(["全屏", "自定义区域"])
+        self.area_combo.currentTextChanged.connect(self.on_area_changed)
+        fl.addRow("范围:", self.area_combo)
+
+        self.area_edit = QLineEdit("1280x720+100+100")
+        self.area_edit.setEnabled(False)
+        self.area_edit.setPlaceholderText("宽x高+X+Y，如 1280x720+100+100")
+        fl.addRow("区域:", self.area_edit)
+
+        self.fps_spin = QSpinBox()
+        self.fps_spin.setRange(1, 60)
+        self.fps_spin.setValue(30)
+        self.fps_spin.setSuffix(" fps")
+        fl.addRow("帧率:", self.fps_spin)
+
+        self.audio_combo = QComboBox()
+        self.audio_combo.addItems(["无声音", "系统声音 (PulseAudio)"])
+        fl.addRow("音频:", self.audio_combo)
+        form.setLayout(fl)
+
+        self.status_label = QLabel("状态: 就绪")
+        self.status_label.setFont(QFont("", 10))
+        self.status_label.setStyleSheet("color: #2e7d32;")
+        self.time_label = QLabel("时长: 00:00")
+        self.time_label.setFont(QFont("Mono", 10))
+
+        self.start_btn = QPushButton("● 开始录制")
+        self.start_btn.setStyleSheet(
+            "QPushButton { background-color: #4caf50; color: white; "
+            "font-weight: bold; padding: 8px; border-radius: 4px; }"
+            "QPushButton:hover { background-color: #45a049; }"
+            "QPushButton:disabled { background-color: #cccccc; color: #888888; }"
+        )
+        self.start_btn.clicked.connect(self.start_recording)
+
+        self.stop_btn = QPushButton("■ 停止录制")
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.setStyleSheet(
+            "QPushButton { background-color: #f44336; color: white; "
+            "font-weight: bold; padding: 8px; border-radius: 4px; }"
+            "QPushButton:hover { background-color: #da190b; }"
+            "QPushButton:disabled { background-color: #cccccc; color: #888888; }"
+        )
+        self.stop_btn.clicked.connect(self.stop_recording)
+
+        btn_row = QHBoxLayout()
+        btn_row.addWidget(self.start_btn)
+        btn_row.addWidget(self.stop_btn)
+
+        bottom_row = QHBoxLayout()
+        self.play_btn = QPushButton("播放最新录制")
+        self.play_btn.clicked.connect(self.play_latest)
+        self.folder_btn = QPushButton("打开文件夹")
+        self.folder_btn.clicked.connect(self.open_folder)
+        bottom_row.addWidget(self.play_btn)
+        bottom_row.addWidget(self.folder_btn)
+
+        layout = QVBoxLayout()
+        layout.addWidget(title)
+        layout.addWidget(form)
+        layout.addWidget(self.status_label)
+        layout.addWidget(self.time_label)
+        layout.addLayout(btn_row)
+        layout.addLayout(bottom_row)
+        layout.addStretch(1)
+        self.setLayout(layout)
+
+        self.setWindowIcon(self.app_icon())
+
+        # 托盘
+        self.tray = None
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            self.tray = QSystemTrayIcon(self)
+            self.tray.setIcon(self.app_icon())
+            self.tray.setToolTip("openEuler Recorder")
+            tray_menu = QMenu()
+            tray_menu.addAction("显示窗口", self.show_window)
+            tray_menu.addAction("开始/停止录制", self.toggle)
+            tray_menu.addSeparator()
+            tray_menu.addAction("退出", self.quit_app)
+            self.tray.setContextMenu(tray_menu)
+            self.tray.activated.connect(self.on_tray_activated)
+            self.tray.show()
+            QApplication.setQuitOnLastWindowClosed(False)
+        else:
+            # 没有托盘就别把窗口关掉后留一个杀不掉的幽灵进程
+            QApplication.setQuitOnLastWindowClosed(True)
+
+    def app_icon(self):
+        icon = QIcon.fromTheme(APP_ICON_NAME)
+        if icon.isNull():
+            icon = QIcon.fromTheme(FALLBACK_ICON_NAME)
+        if icon.isNull():
+            icon = self.style().standardIcon(QStyle.SP_ComputerIcon)
+        return icon
+
+    def on_tray_activated(self, reason):
+        if reason == QSystemTrayIcon.Trigger:
+            self.toggle()
+
+    def show_window(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    # ------------------------------------------------------------ actions
+    def quit_app(self):
+        if self.recording:
+            self.stop_recording()
+        QApplication.quit()
+
+    def toggle(self):
+        if self.recording:
+            self.stop_recording()
+        else:
+            self.start_recording()
+
+    def on_area_changed(self, text):
+        self.area_edit.setEnabled(text == "自定义区域")
+
+    def current_file(self):
+        name = self.name_edit.text().strip()
+        if not name:
+            name = "rec-" + datetime.now().strftime("%Y%m%d-%H%M%S") + ".mp4"
+        if not name.lower().endswith((".mp4", ".mkv", ".webm")):
+            name += ".mp4"
+        return os.path.join(REC_DIR, name)
+
+    def parse_area(self, text):
+        m = AREA_RE.match(text.strip())
+        if not m:
+            raise ValueError(
+                "区域格式错误，应为 宽x高+X+Y，例如 1280x720+100+100"
+            )
+        w, h, x, y = (int(g) for g in m.groups())
+        if w < 1 or h < 1 or w > AREA_MAX or h > AREA_MAX:
+            raise ValueError("区域的宽高必须在 1..%d 之间" % AREA_MAX)
+        return w, h, x, y
+
+    def build_args(self, out):
+        fps = str(self.fps_spin.value())
+        if self.area_combo.currentText() == "自定义区域":
+            w, h, x, y = self.parse_area(self.area_edit.text())
+            video = ["-f", "x11grab", "-video_size", "%dx%d" % (w, h),
+                     "-framerate", fps, "-i", "%s+%d,%d" % (DISPLAY, x, y)]
+        else:
+            video = ["-f", "x11grab", "-framerate", fps, "-i", DISPLAY]
+
+        with_audio = self.audio_combo.currentIndex() == 1
+        args = ["-y", "-hide_banner", "-loglevel", "warning"] + video
+        if with_audio:
+            args += ["-f", "pulse", "-i", "default"]
+        args += ["-c:v", "libx264", "-preset", "ultrafast",
+                 "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+        if with_audio:
+            args += ["-c:a", "aac", "-b:a", "128k"]
+        args += [out]
+        return args
+
+    # --------------------------------------------------------- recording
+    def start_recording(self):
+        if self.recording:
+            return
+        try:
+            os.makedirs(REC_DIR, exist_ok=True)
+        except OSError as e:
+            QMessageBox.critical(self, "错误", "无法创建输出目录:\n%s" % e)
+            return
+
+        out = self.current_file()
+        try:
+            args = self.build_args(out)
+        except ValueError as e:
+            QMessageBox.warning(self, "输入错误", str(e))
+            return
+
+        self._stopping = False
+        self.process = QProcess(self)
+        self.process.setProcessChannelMode(QProcess.MergedChannels)
+        self.process.finished.connect(self.on_finished)
+        self.process.errorOccurred.connect(self.on_process_error)
+        self.process.start("ffmpeg", args)
+        if not self.process.waitForStarted(3000):
+            QMessageBox.critical(
+                self, "错误",
+                "无法启动 ffmpeg，请确认已安装：\n"
+                "  openEuler/Fedora: sudo dnf install ffmpeg\n"
+                "  Debian/Ubuntu:    sudo apt install ffmpeg",
+            )
+            return
+
+        self.recording = True
+        self._current_out = out
+        self._started_at = time.monotonic()
+        self.start_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.name_edit.setEnabled(False)
+        self.area_combo.setEnabled(False)
+        self.area_edit.setEnabled(False)
+        self.fps_spin.setEnabled(False)
+        self.audio_combo.setEnabled(False)
+        self.status_label.setText("状态: 正在录制 → %s" % os.path.basename(out))
+        self.status_label.setStyleSheet("color: #c62828; font-weight: bold;")
+        self.timer.start(500)
+        if self.tray:
+            self.tray.showMessage("屏幕录制", "已开始录制",
+                                  QSystemTrayIcon.Information, 2000)
+
+    def stop_recording(self):
+        if not self.recording or self.process is None:
+            return
+        self._stopping = True
+        out = self._current_out or self.current_file()
+
+        # ffmpeg 默认开启 stdin 交互（stdin 未被用作输入时），'q' 会触发优雅收尾
+        self.process.write(b"q")
+        if not self.process.waitForFinished(5000):
+            self.process.terminate()          # SIGTERM
+            if not self.process.waitForFinished(3000):
+                self.process.kill()           # SIGKILL
+                self.process.waitForFinished(2000)
+
+        self._reset_ui()
+        self.status_label.setText("状态: 已停止，文件已保存")
+        self.status_label.setStyleSheet("color: #2e7d32;")
+        if os.path.isfile(out):
+            self.status_label.setText(
+                "状态: 已保存 %s (%s)" % (os.path.basename(out), human_size(out))
+            )
+        if self.tray:
+            self.tray.showMessage("屏幕录制", "录制完成，文件已保存",
+                                  QSystemTrayIcon.Information, 2000)
+
+    def _reset_ui(self):
+        self.recording = False
+        self.timer.stop()
+        self.start_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
+        self.name_edit.setEnabled(True)
+        self.area_combo.setEnabled(True)
+        self.area_edit.setEnabled(self.area_combo.currentText() == "自定义区域")
+        self.fps_spin.setEnabled(True)
+        self.audio_combo.setEnabled(True)
+
+    def on_finished(self, exit_code, status):
+        if not self.recording:
+            return
+        self._reset_ui()
+        if self._stopping:
+            self.status_label.setText("状态: 已停止")
+            self.status_label.setStyleSheet("color: #2e7d32;")
+            return
+        self.status_label.setText("状态: 录制意外结束 (exit %d)" % exit_code)
+        self.status_label.setStyleSheet("color: #c62828;")
+        detail = bytes(self.process.readAll()).decode("utf-8", "replace").strip()
+        if detail:
+            QMessageBox.warning(self, "录制中断", detail[-1500:])
+
+    def on_process_error(self, err):
+        # 启动阶段的失败由 start_recording() 统一提示，这里只在录制中途出错时才报
+        if not self.recording:
+            return
+        if err == QProcess.Crashed:
+            self.status_label.setText("状态: ffmpeg 异常退出")
+            self.status_label.setStyleSheet("color: #c62828;")
+
+    def tick(self):
+        if not self.recording:
+            return
+        elapsed = int(time.monotonic() - self._started_at)
+        m, s = divmod(elapsed, 60)
+        h, m = divmod(m, 60)
+        if h:
+            self.time_label.setText("时长: %02d:%02d:%02d" % (h, m, s))
+        else:
+            self.time_label.setText("时长: %02d:%02d" % (m, s))
+
+    # ------------------------------------------------------------- misc
+    def latest_file(self):
+        try:
+            names = [f for f in os.listdir(REC_DIR)
+                     if f.lower().endswith((".mp4", ".mkv", ".webm"))]
+        except OSError:
+            return None
+        if not names:
+            return None
+        files = [os.path.join(REC_DIR, f) for f in names]
+        return max(files, key=os.path.getmtime)
+
+    def play_latest(self):
+        latest = self.latest_file()
+        if not latest:
+            QMessageBox.information(self, "提示", "还没有录制文件")
+            return
+        try:
+            subprocess.Popen(["ffplay", "-autoexit", latest],
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        except OSError:
+            QMessageBox.warning(
+                self, "无法播放",
+                "未找到 ffplay。请用系统播放器打开:\n%s" % latest,
+            )
+
+    def open_folder(self):
+        try:
+            os.makedirs(REC_DIR, exist_ok=True)
+            subprocess.Popen(["xdg-open", REC_DIR],
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        except OSError:
+            QMessageBox.warning(self, "无法打开", "目录位置:\n%s" % REC_DIR)
+
+    def closeEvent(self, event):
+        if self.recording:
+            reply = QMessageBox.question(
+                self, "确认", "正在录制中，确定要停止并退出吗？",
+                QMessageBox.Yes | QMessageBox.No)
+            if reply == QMessageBox.No:
+                event.ignore()
+                return
+            self.stop_recording()
+        event.accept()
+        if self.tray is None:
+            QApplication.quit()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="openEuler Recorder GUI (ffmpeg x11grab)")
+    parser.add_argument("--version", action="version",
+                        version=PROG + " " + VERSION)
+    parser.parse_args()
+
+    app = QApplication(sys.argv)
+    app.setApplicationName(PROG)
+    w = RecorderGUI()
+    w.show()
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()
