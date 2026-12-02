@@ -77,7 +77,7 @@ export PATH="$HOME/.local/bin:$PATH"
 ### From the RPM
 
 ```bash
-sudo dnf install ./openEuler-recorder-0.1.0-1.*.noarch.rpm
+sudo dnf install ./openEuler-recorder-*.noarch.rpm
 ```
 
 The package is called `openEuler-recorder` and installs:
@@ -189,7 +189,7 @@ The project builds into a single RPM called `openEuler-recorder`, version `0.1.0
 
 ```bash
 ./packaging/build-rpm.sh
-sudo dnf install ./openEuler-recorder-0.1.0-1.*.noarch.rpm
+sudo dnf install ./openEuler-recorder-*.noarch.rpm
 ```
 
 The spec lives in `packaging/openEuler-recorder.spec` and needs only `Requires: ffmpeg` and `Requires: python3-qt5`; both are runtime requirements, not build ones. An AppImage recipe is in `packaging/appimage/build-appimage.sh`, and `docs/EUR.md` and `docs/openeuler-onboarding.md` cover publishing the package.
